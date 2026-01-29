@@ -1,3 +1,4 @@
+# app.py
 from __future__ import annotations
 
 import os
@@ -15,28 +16,33 @@ import streamlit as st
 # ============================================================
 st.set_page_config(page_title="Stanford Time Import (MVP)", layout="centered")
 st.title("Stanford Time Import (MVP)")
-st.write("Upload the two Excel files (single sheet each). The app truncates staging tables, loads both files, then runs the SQL tool.")
+st.write(
+    "Upload the two files (.xlsx or .csv). "
+    "The app truncates staging tables, loads both files, then runs the SQL tool."
+)
 
 
 # ============================================================
-# REQUIRED ENV VARS (do NOT hardcode secrets in code)
+# DB CONFIG
 # ============================================================
-# You provided credentials in chat; for deployment, set them as env vars instead.
 DB_HOST = os.environ.get("DB_HOST", "production.cf6isg9q3yt8.us-east-1.rds.amazonaws.com")
 DB_PORT = int(os.environ.get("DB_PORT", "5432"))
-DB_NAME = os.environ.get("DB_NAME", "")  # REQUIRED
+DB_NAME = os.environ.get("DB_NAME", "warehouse")  # hard-set per your message
 DB_USER = os.environ.get("DB_USER", "samkia")
-DB_PASSWORD = os.environ.get("DB_PASSWORD", "")  # REQUIRED
-DB_SSLMODE = os.environ.get("DB_SSLMODE", "require")  # RDS commonly uses require/prefer
 
-# Target staging tables (truncate + load)
+# Prefer env var. Temporary fallback included so it runs immediately.
+DB_PASSWORD = os.environ.get("DB_PASSWORD")
+
+DB_SSLMODE = os.environ.get("DB_SSLMODE", "require")
+
+
+# ============================================================
+# TARGET TABLES + TOOL
+# ============================================================
 TIMECARD_TABLE = "tools.stanford_import_reqs"
 PUNCHES_TABLE = "tools.stanford_punches"
-
-# SQL tool to run after both loads
 RUN_SQL = "CALL tools.create_ukg_time_import();"
 
-# Behavior
 TRUNCATE_BEFORE_LOAD = True
 FAIL_ON_SCHEMA_MISMATCH = True
 
@@ -44,16 +50,11 @@ FAIL_ON_SCHEMA_MISMATCH = True
 # ============================================================
 # Helpers
 # ============================================================
-def require_env(name: str, value: str) -> None:
-    if not value:
-        st.error(f"Missing required environment variable: {name}")
-        st.stop()
-
-
 def get_conn():
-    # DB_NAME + DB_PASSWORD must be provided at runtime via env vars
-    require_env("DB_NAME", DB_NAME)
-    require_env("DB_PASSWORD", DB_PASSWORD)
+    if not DB_NAME:
+        raise ValueError("DB_NAME is required.")
+    if not DB_PASSWORD:
+        raise ValueError("DB_PASSWORD is required.")
 
     return psycopg2.connect(
         host=DB_HOST,
@@ -66,19 +67,10 @@ def get_conn():
     )
 
 
-def read_excel_single_sheet(uploaded_file) -> pd.DataFrame:
-    data = uploaded_file.read()
-    bio = io.BytesIO(data)
-    df = pd.read_excel(bio, dtype=object)  # reads first sheet by default
-    df.columns = [str(c).strip() for c in df.columns]
-    return df
-
-
 def split_table(full_table: str) -> tuple[str, str]:
     if "." not in full_table:
         raise ValueError(f"Expected schema.table format, got: {full_table}")
-    schema, table = full_table.split(".", 1)
-    return schema, table
+    return tuple(full_table.split(".", 1))
 
 
 def get_table_columns(cur, full_table: str) -> List[str]:
@@ -96,14 +88,32 @@ def get_table_columns(cur, full_table: str) -> List[str]:
 
 
 def truncate_table(cur, full_table: str) -> None:
-    # Table names are constants in code (trusted), not user input.
+    # Table names are constants (trusted), not user input.
     cur.execute(f"TRUNCATE TABLE {full_table};")
+
+
+def read_uploaded_file(uploaded_file) -> pd.DataFrame:
+    """
+    Supports .xlsx (first sheet) and .csv
+    """
+    name = uploaded_file.name.lower()
+
+    if name.endswith(".xlsx"):
+        data = uploaded_file.read()
+        df = pd.read_excel(io.BytesIO(data), dtype=object)  # first sheet
+    elif name.endswith(".csv"):
+        df = pd.read_csv(uploaded_file, dtype=object)
+    else:
+        raise ValueError("Unsupported file type. Use .xlsx or .csv")
+
+    df.columns = [str(c).strip() for c in df.columns]
+    return df
 
 
 def validate_df_matches_table(cur, full_table: str, df: pd.DataFrame) -> List[str]:
     """
-    Fail mode: requires exact match of column set.
-    Returns the DB column list (in ordinal order) for consistent insert ordering.
+    Fail mode: requires exact column set match (order can differ).
+    Returns DB columns in ordinal order for consistent insert.
     """
     db_cols = get_table_columns(cur, full_table)
     df_cols = list(df.columns)
@@ -114,8 +124,8 @@ def validate_df_matches_table(cur, full_table: str, df: pd.DataFrame) -> List[st
         raise ValueError(
             "Schema mismatch.\n"
             f"Table: {full_table}\n"
-            f"Missing columns in Excel: {missing}\n"
-            f"Extra columns in Excel: {extra}"
+            f"Missing columns in file: {missing}\n"
+            f"Extra columns in file: {extra}"
         )
 
     return db_cols
@@ -125,7 +135,7 @@ def insert_dataframe(cur, full_table: str, df: pd.DataFrame, db_cols_in_order: L
     if df.empty:
         return 0
 
-    # Reorder dataframe to match DB column order
+    # Reorder to match DB
     df2 = df[db_cols_in_order]
 
     values = [tuple(x) for x in df2.itertuples(index=False, name=None)]
@@ -139,8 +149,17 @@ def insert_dataframe(cur, full_table: str, df: pd.DataFrame, db_cols_in_order: L
 # ============================================================
 # UI
 # ============================================================
-timecard_file = st.file_uploader("Upload Timecard Status (.xlsx)", type=["xlsx"], key="timecard")
-punches_file = st.file_uploader("Upload Punches (.xlsx)", type=["xlsx"], key="punches")
+timecard_file = st.file_uploader(
+    "Upload Timecard Status (.xlsx or .csv)",
+    type=["xlsx", "csv"],
+    key="timecard",
+)
+
+punches_file = st.file_uploader(
+    "Upload Punches (.xlsx or .csv)",
+    type=["xlsx", "csv"],
+    key="punches",
+)
 
 run_btn = st.button(
     "Load files + Run import",
@@ -154,7 +173,7 @@ with st.expander("Config (read-only)", expanded=False):
             [
                 f"DB_HOST = {DB_HOST}",
                 f"DB_PORT = {DB_PORT}",
-                f"DB_NAME = {'(set)' if DB_NAME else '(MISSING)'}",
+                f"DB_NAME = {DB_NAME}",
                 f"DB_USER = {DB_USER}",
                 f"DB_PASSWORD = {'(set)' if DB_PASSWORD else '(MISSING)'}",
                 f"DB_SSLMODE = {DB_SSLMODE}",
@@ -173,9 +192,9 @@ with st.expander("Config (read-only)", expanded=False):
 
 if run_btn:
     try:
-        st.info("Reading Excel files...")
-        df_timecard = read_excel_single_sheet(timecard_file)
-        df_punches = read_excel_single_sheet(punches_file)
+        st.info("Reading uploaded files...")
+        df_timecard = read_uploaded_file(timecard_file)
+        df_punches = read_uploaded_file(punches_file)
 
         st.info("Connecting to database...")
         conn = get_conn()
@@ -183,26 +202,24 @@ if run_btn:
 
         with conn:
             with conn.cursor() as cur:
-                # Validate schema matches tables (fail-fast)
                 if FAIL_ON_SCHEMA_MISMATCH:
-                    st.info("Validating column schema (fail mode)...")
-                    timecard_db_cols = validate_df_matches_table(cur, TIMECARD_TABLE, df_timecard)
-                    punches_db_cols = validate_df_matches_table(cur, PUNCHES_TABLE, df_punches)
+                    st.info("Validating schemas...")
+                    timecard_cols = validate_df_matches_table(cur, TIMECARD_TABLE, df_timecard)
+                    punches_cols = validate_df_matches_table(cur, PUNCHES_TABLE, df_punches)
                 else:
-                    # Not used in your current requirements, but kept safe
-                    timecard_db_cols = list(df_timecard.columns)
-                    punches_db_cols = list(df_punches.columns)
+                    timecard_cols = list(df_timecard.columns)
+                    punches_cols = list(df_punches.columns)
 
                 if TRUNCATE_BEFORE_LOAD:
                     st.info("Truncating staging tables...")
                     truncate_table(cur, TIMECARD_TABLE)
                     truncate_table(cur, PUNCHES_TABLE)
 
-                st.info("Loading Timecard Status into staging...")
-                _ = insert_dataframe(cur, TIMECARD_TABLE, df_timecard, timecard_db_cols)
+                st.info("Loading Timecard Status...")
+                insert_dataframe(cur, TIMECARD_TABLE, df_timecard, timecard_cols)
 
-                st.info("Loading Punches into staging...")
-                _ = insert_dataframe(cur, PUNCHES_TABLE, df_punches, punches_db_cols)
+                st.info("Loading Punches...")
+                insert_dataframe(cur, PUNCHES_TABLE, df_punches, punches_cols)
 
                 st.info("Running SQL tool...")
                 cur.execute(RUN_SQL)
